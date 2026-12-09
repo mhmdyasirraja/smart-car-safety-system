@@ -1,4 +1,7 @@
 #include <Arduino.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include "secrets.h"
 
 namespace Pin
 {
@@ -17,13 +20,19 @@ namespace Config
 
     // Divider: 100Ω (atas) + 220Ω (bawah). Ubah kalau resistor berbeda.
     constexpr float RASIO_DIVIDER = (100.0f + 220.0f) / 220.0f;
-
     // Threshold dalam mV di sisi sensor (sebelum divider). SEMENTARA, belum ppm.
     constexpr float BATAS_WASPADA_MV = 1000.0f;
     constexpr float BATAS_BAHAYA_MV = 2000.0f;
     constexpr float HISTERESIS_MV = 100.0f;
     constexpr float BATAS_ERROR_MV = 50.0f; // nyangkut ~0 V => sensor/kabel bermasalah
 } // namespace Config
+
+namespace Net
+{
+    constexpr uint32_t WIFI_RETRY_MS = 10000;
+    constexpr uint16_t HTTP_TIMEOUT_MS = 3000;
+    constexpr uint32_t INTERVAL_PING_MS = 15000; // hanya untuk tes
+} // namespace Net
 
 enum class Status
 {
@@ -126,6 +135,62 @@ void perbaruiLed(Status s)
 Status statusSekarang = Status::PEMANASAN;
 uint32_t terakhirBaca = 0;
 
+void mulaiWifi()
+{
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    Serial.printf("WiFi: menghubungkan ke %s\n", WIFI_SSID);
+}
+
+// Non-blocking: dipanggil tiap loop, jadi LED dan sensor tetap jalan walau WiFi putus.
+void perbaruiWifi()
+{
+    static uint32_t terakhirCoba = 0;
+    static bool sebelumnyaTerhubung = false;
+
+    const bool terhubung = (WiFi.status() == WL_CONNECTED);
+
+    if (terhubung && !sebelumnyaTerhubung)
+    {
+        Serial.printf("WiFi: terhubung | IP ESP32 = %s | RSSI = %d dBm\n",
+                      WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    }
+    else if (!terhubung && sebelumnyaTerhubung)
+    {
+        Serial.println("WiFi: terputus");
+    }
+    sebelumnyaTerhubung = terhubung;
+
+    if (!terhubung && millis() - terakhirCoba >= Net::WIFI_RETRY_MS)
+    {
+        terakhirCoba = millis();
+        Serial.println("WiFi: mencoba konek ulang...");
+        WiFi.reconnect();
+    }
+}
+
+// Hanya untuk tes jalur ke server. Pengiriman data sungguhan nanti pindah ke task terpisah.
+void tesPing()
+{
+    if (WiFi.status() != WL_CONNECTED)
+        return;
+
+    HTTPClient http;
+    http.setConnectTimeout(Net::HTTP_TIMEOUT_MS);
+    http.setTimeout(Net::HTTP_TIMEOUT_MS);
+    http.begin(String(SERVER_BASE_URL) + "/api/v1/ping");
+    http.addHeader("Authorization", String("Bearer ") + DEVICE_TOKEN);
+    http.addHeader("Accept", "application/json");
+
+    const int kode = http.GET();
+    if (kode > 0)
+        Serial.printf("PING: HTTP %d | %s\n", kode, http.getString().c_str());
+    else
+        Serial.printf("PING gagal: %s\n", HTTPClient::errorToString(kode).c_str());
+
+    http.end();
+}
+
 void setup()
 {
     Serial.begin(115200);
@@ -140,6 +205,7 @@ void setup()
     setLed(true, true, true);
     delay(800);
     setLed(false, false, false);
+    mulaiWifi();
 
     Serial.println("\n=== MONITORING MQ-7 - ESP32 ===");
 }
@@ -160,6 +226,15 @@ void loop()
         statusSekarang = tentukanStatus(mv, statusSekarang);
 
         Serial.printf("Sensor: %.0f mV | STATUS: %s\n", mv, namaStatus(statusSekarang));
+    }
+
+    perbaruiWifi();
+
+    static uint32_t terakhirPing = 0;
+    if (millis() - terakhirPing >= Net::INTERVAL_PING_MS)
+    {
+        terakhirPing = millis();
+        tesPing();
     }
 
     perbaruiLed(statusSekarang);
