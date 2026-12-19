@@ -31,7 +31,6 @@ namespace Net
 {
     constexpr uint32_t WIFI_RETRY_MS = 10000;
     constexpr uint16_t HTTP_TIMEOUT_MS = 3000;
-    constexpr uint32_t INTERVAL_PING_MS = 15000; // hanya untuk tes
 } // namespace Net
 
 enum class Status
@@ -61,17 +60,41 @@ const char *namaStatus(Status s)
     return "?";
 }
 
-// Rata-rata beberapa sampel untuk meredam noise ADC, lalu kembalikan ke skala sensor.
-float bacaSensorMv()
+struct Sampel
 {
-    uint32_t total = 0;
+    float mv;     // skala sensor (setelah divider)
+    uint16_t adc; // rata-rata ADC mentah, 0-4095
+};
+
+// Rata-rata beberapa sampel untuk meredam noise ADC, lalu kembalikan ke skala sensor.
+Sampel bacaSensor()
+{
+    uint32_t totalMv = 0;
+    uint32_t totalAdc = 0;
     for (uint8_t i = 0; i < Config::JUMLAH_SAMPEL; i++)
     {
-        total += analogReadMilliVolts(Pin::MQ7);
+        totalMv += analogReadMilliVolts(Pin::MQ7);
+        totalAdc += analogRead(Pin::MQ7);
         delayMicroseconds(200);
     }
-    float mvPin = static_cast<float>(total) / Config::JUMLAH_SAMPEL;
-    return mvPin * Config::RASIO_DIVIDER;
+    Sampel s;
+    s.mv = (static_cast<float>(totalMv) / Config::JUMLAH_SAMPEL) * Config::RASIO_DIVIDER;
+    s.adc = static_cast<uint16_t>(totalAdc / Config::JUMLAH_SAMPEL);
+    return s;
+}
+
+// SEMENTARA: pemetaan per segmen agar ppm di web sejajar dengan ambang mV di alat.
+// BUKAN kalibrasi. Ganti setelah ada pengukuran terhadap alat referensi.
+float perkirakanPpm(float mv)
+{
+    float ppm;
+    if (mv <= Config::BATAS_WASPADA_MV)
+        ppm = mv * 18.0f / Config::BATAS_WASPADA_MV;
+    else if (mv <= Config::BATAS_BAHAYA_MV)
+        ppm = 18.0f + (mv - Config::BATAS_WASPADA_MV) * 17.0f / (Config::BATAS_BAHAYA_MV - Config::BATAS_WASPADA_MV);
+    else
+        ppm = 35.0f + (mv - Config::BATAS_BAHAYA_MV) * 0.02f;
+    return constrain(ppm, 0.0f, 5000.0f);
 }
 
 // Histeresis: naik status langsung, turun status harus lewat margin.
@@ -169,24 +192,52 @@ void perbaruiWifi()
     }
 }
 
-// Hanya untuk tes jalur ke server. Pengiriman data sungguhan nanti pindah ke task terpisah.
-void tesPing()
+const char *namaLevel(Status s)
+{
+    switch (s)
+    {
+    case Status::WASPADA:
+        return "waspada";
+    case Status::BAHAYA:
+        return "bahaya";
+    default:
+        return "aman";
+    }
+}
+
+// SEMENTARA blocking (maks. ~6 dtk bila server tidak menjawab). Langkah berikutnya: task terpisah.
+void kirimPembacaan(Status s, const Sampel &sampel)
 {
     if (WiFi.status() != WL_CONNECTED)
         return;
 
+    char body[192];
+    if (s == Status::SENSOR_ERROR)
+    {
+        snprintf(body, sizeof(body),
+                 "{\"kode_perangkat\":\"%s\",\"sensor_status\":\"error\"}", DEVICE_CODE);
+    }
+    else
+    {
+        snprintf(body, sizeof(body),
+                 "{\"kode_perangkat\":\"%s\",\"sensor_status\":\"ok\",\"nilai_adc\":%u,"
+                 "\"kadar_co_ppm\":%.2f,\"status_level\":\"%s\"}",
+                 DEVICE_CODE, sampel.adc, perkirakanPpm(sampel.mv), namaLevel(s));
+    }
+
     HTTPClient http;
     http.setConnectTimeout(Net::HTTP_TIMEOUT_MS);
     http.setTimeout(Net::HTTP_TIMEOUT_MS);
-    http.begin(String(SERVER_BASE_URL) + "/api/v1/ping");
+    http.begin(String(SERVER_BASE_URL) + "/api/v1/readings");
     http.addHeader("Authorization", String("Bearer ") + DEVICE_TOKEN);
+    http.addHeader("Content-Type", "application/json");
     http.addHeader("Accept", "application/json");
 
-    const int kode = http.GET();
+    const int kode = http.POST(String(body));
     if (kode > 0)
-        Serial.printf("PING: HTTP %d | %s\n", kode, http.getString().c_str());
+        Serial.printf("KIRIM: HTTP %d | %s\n", kode, http.getString().c_str());
     else
-        Serial.printf("PING gagal: %s\n", HTTPClient::errorToString(kode).c_str());
+        Serial.printf("KIRIM gagal: %s\n", HTTPClient::errorToString(kode).c_str());
 
     http.end();
 }
@@ -222,20 +273,15 @@ void loop()
     {
         terakhirBaca = now;
 
-        const float mv = bacaSensorMv();
-        statusSekarang = tentukanStatus(mv, statusSekarang);
+        const Sampel sampel = bacaSensor();
+        statusSekarang = tentukanStatus(sampel.mv, statusSekarang);
 
-        Serial.printf("Sensor: %.0f mV | STATUS: %s\n", mv, namaStatus(statusSekarang));
+        Serial.printf("Sensor: %.0f mV (ADC %u) | STATUS: %s\n",
+                      sampel.mv, sampel.adc, namaStatus(statusSekarang));
+
+        kirimPembacaan(statusSekarang, sampel);
     }
 
     perbaruiWifi();
-
-    static uint32_t terakhirPing = 0;
-    if (millis() - terakhirPing >= Net::INTERVAL_PING_MS)
-    {
-        terakhirPing = millis();
-        tesPing();
-    }
-
     perbaruiLed(statusSekarang);
 }
